@@ -1,36 +1,39 @@
-#include <QApplication>
-#include <QStyleFactory>
-#include <QPalette>
-#include <QColor>
-#include <QMetaType>
 #include "MainWindow.h"
-#include "RenderWorker.h"
 
-int main(int argc, char** argv) {
+#include <QApplication>
+#include <QColor>
+#include <QPalette>
+#include <QStyleFactory>
+
+namespace {
+
+// A dark theme so the fractals pop and screenshots look clean.
+QPalette darkPalette()
+{
+    QPalette p;
+    p.setColor(QPalette::Window, QColor(30, 31, 34));
+    p.setColor(QPalette::WindowText, QColor(220, 220, 220));
+    p.setColor(QPalette::Base, QColor(24, 25, 28));
+    p.setColor(QPalette::AlternateBase, QColor(37, 38, 42));
+    p.setColor(QPalette::Text, QColor(220, 220, 220));
+    p.setColor(QPalette::Button, QColor(45, 46, 50));
+    p.setColor(QPalette::ButtonText, QColor(230, 230, 230));
+    p.setColor(QPalette::Highlight, QColor(64, 132, 214));
+    p.setColor(QPalette::HighlightedText, Qt::white);
+    p.setColor(QPalette::ToolTipBase, QColor(45, 46, 50));
+    p.setColor(QPalette::ToolTipText, QColor(230, 230, 230));
+    return p;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
     QApplication app(argc, argv);
+    app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
+    app.setPalette(darkPalette());
 
-    // Types crossing the GUI <-> worker thread boundary in queued connections.
-    qRegisterMetaType<FractalParams>("FractalParams");
-    qRegisterMetaType<RenderResult>("RenderResult");
-    qRegisterMetaType<Backend>("Backend");
-
-    // A modern dark theme so the fractals pop and screenshots look clean.
-    app.setStyle(QStyleFactory::create("Fusion"));
-    QPalette dark;
-    dark.setColor(QPalette::Window,          QColor(30, 31, 34));
-    dark.setColor(QPalette::WindowText,      QColor(220, 220, 220));
-    dark.setColor(QPalette::Base,            QColor(24, 25, 28));
-    dark.setColor(QPalette::AlternateBase,   QColor(37, 38, 42));
-    dark.setColor(QPalette::Text,            QColor(220, 220, 220));
-    dark.setColor(QPalette::Button,          QColor(45, 46, 50));
-    dark.setColor(QPalette::ButtonText,      QColor(230, 230, 230));
-    dark.setColor(QPalette::Highlight,       QColor(64, 132, 214));
-    dark.setColor(QPalette::HighlightedText, Qt::white);
-    dark.setColor(QPalette::ToolTipBase,     QColor(45, 46, 50));
-    dark.setColor(QPalette::ToolTipText,     QColor(230, 230, 230));
-    app.setPalette(dark);
-
-    MainWindow w;
-    w.show();
+    fr::MainWindow window;
+    window.show();
     return app.exec();
 }

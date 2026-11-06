@@ -1,41 +1,44 @@
+// Dispatches a render to the chosen back-end and owns the reusable buffers.
 #pragma once
+
 #include "Types.h"
+
 #include <QImage>
 #include <QString>
+
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
-enum class Backend {
-    CpuSingle,
-    CpuMulti,
-    Cuda
-};
+namespace fr {
+
+enum class Backend { CpuSingle, CpuMulti, Cuda };
 
 struct RenderResult {
-    QImage  image;
-    double  milliseconds = 0.0;
+    QImage image;
+    double milliseconds = 0.0;
     QString backendName;
-    bool    ok = false;
+    QString error;             // set when ok == false and not cancelled
+    bool ok = false;
+    bool cancelled = false;
 };
 
-// Owns reusable pixel buffers and dispatches rendering to the chosen back-end.
-// Not thread-safe by itself; in the app a single instance lives on the worker
-// thread (RenderWorker) and is never touched from the GUI thread.
+// Not thread-safe by itself: the single instance lives on the worker thread
+// (RenderWorker) and is never touched from the GUI thread.
 class FractalRenderer {
 public:
-    RenderResult render(const FractalParams& p, Backend backend);
+    // Renders `p` with `backend`. CPU renders poll `cancel` between rows and
+    // return early with cancelled == true when it becomes set.
+    [[nodiscard]] RenderResult render(const FractalParams &p, Backend backend, const std::atomic<bool> &cancel);
 
-    static bool    cudaSupported();
-    static QString backendName(Backend b);
+    [[nodiscard]] static bool cudaSupported();
+    [[nodiscard]] static QString backendName(Backend b);
 
 private:
-    std::vector<uint32_t> m_buffer;     // final image, width * height
-    std::vector<uint32_t> m_hiBuffer;   // supersampled image, (w*ss) * (h*ss)
+    std::vector<std::uint32_t> m_hiRes; // super-sampled image, (w*ss) x (h*ss)
 
-    RenderResult renderCpu(const FractalParams& p, bool multiThreaded);
-#ifdef HAVE_CUDA
-    RenderResult renderCuda(const FractalParams& p);
-#endif
-    void   downsample(const FractalParams& p);
-    QImage bufferToImage(const FractalParams& p);
+    RenderResult renderCpu(const FractalParams &p, bool multiThreaded, const std::atomic<bool> &cancel);
+    RenderResult renderCuda(const FractalParams &p);
 };
+
+} // namespace fr

@@ -1,16 +1,16 @@
 # Fractal Studio — CPU vs CUDA
 
-An interactive escape-time fractal explorer built with **Qt 6 (C++17)** that
+An interactive escape-time fractal explorer built with **Qt 6 (C++23)** that
 runs the *same* computation on three different back-ends and compares their
 performance live in the UI:
 
 - **CPU (single-threaded)** — a straightforward baseline
-- **CPU (multi-threaded)** — the same math parallelized across rows with `std::thread`
+- **CPU (multi-threaded)** — the same math parallelized over rows with `std::thread`
 - **CUDA (GPU)** — one thread per pixel, computed, colored and down-sampled on the GPU
 
-All back-ends share the same iteration code (`FractalMath.h`) and the same
-coloring pipeline (`ColorMap.h`), so their output is **pixel-for-pixel
-identical** — what you compare is speed, not results.
+All back-ends share one per-pixel pipeline (`FractalMath.h` + `ColorMap.h`),
+so their output is **pixel-for-pixel identical** — what you compare is speed,
+not results.
 
 ![screenshot](screenshot.png)
 
@@ -22,8 +22,11 @@ identical** — what you compare is speed, not results.
   switches to the Julia set seeded at the point under the cursor
 - **Asynchronous rendering** on a worker thread: the UI never blocks, even on
   multi-second CPU renders. During zoom/pan a quick half-resolution preview is
-  shown, then the view automatically settles to a sharp full-resolution frame
-  (latest-wins request coalescing — stale frames are never rendered)
+  shown, then the view settles to a sharp full-resolution frame. Requests are
+  coalesced latest-wins, and a CPU render that has been overtaken by a newer
+  request is abandoned at the next row instead of running to completion
+- **High-DPI aware**: the image is rendered at the screen's device resolution
+  and shown 1:1, so it is sharp on Retina / 4K displays
 - **float / double precision toggle** for every back-end. `float` is fast but
   bottoms out around span 1e-5; `double` reaches ~1e-13 — and on a consumer
   GPU the benchmark makes the FP64 throttling (~1:64) plainly visible
@@ -43,52 +46,49 @@ identical** — what you compare is speed, not results.
 ## Requirements
 
 - **Qt 6** (Widgets module)
-- **CMake 3.20+**
-- A C++17 compiler (MSVC 2022 / GCC / Clang)
-- For the GPU back-end: **NVIDIA CUDA Toolkit** and an NVIDIA GPU
-  (without them the project builds in CPU-only mode — see below)
+- **CMake 3.24+**
+- A C++23 compiler (MSVC 2022 17.13+ / GCC 13+ / Clang 16+)
+- For the GPU back-end: **NVIDIA CUDA Toolkit 12+** and an NVIDIA GPU. Without
+  the toolkit the project configures itself as CPU-only; the GPU entry simply
+  disappears from the UI
 
-## Building a Visual Studio solution (Windows, with CUDA)
+## Building a Visual Studio solution (Windows)
 
-The easiest path — no hand-written project files, CMake configures Qt's MOC step,
-the CUDA build and all include/lib paths for you:
+CMake configures Qt's MOC step, the CUDA build and all include/lib paths:
 
 1. Open `generate_vs_solution.bat`, set `QT_DIR` to your Qt installation
    (e.g. `C:\Qt\6.7.2\msvc2022_64`), and save.
-2. Double-click `generate_vs_solution.bat`. It produces `build\FractalStudio.sln`.
-   (CMake auto-detects your installed Visual Studio, so this works with both
-   VS 2022 and VS 2026.)
+2. Double-click `generate_vs_solution.bat`. It produces `build\FractalStudio.sln`
+   for the newest installed Visual Studio (2022 or 2026).
 3. Open `build\FractalStudio.sln`, set **FractalStudio** as the startup project,
    choose **Release | x64**, and build.
 
 The project targets architecture `sm_89` (RTX 40xx / Ada) by default. Change it
-by editing `CUDA_ARCH` in the `.bat` (e.g. `86` for Ampere, `75` for Turing).
+by editing `CUDA_ARCH` in the `.bat` (`86` for Ampere, `75` for Turing, or
+`native` for whatever GPU the build machine has).
 
 ### Alternative: open the folder directly
 
-Modern Visual Studio can open the project as a CMake folder:
-**File → Open → Folder…** and pick the project root. `CMakePresets.json`
-provides ready-made *vs2022-cuda* and *vs2022-cpu* configurations (adjust the
-Qt path inside the preset first).
+Visual Studio can open the project as a CMake folder: **File → Open → Folder…**
+and pick the project root. `CMakePresets.json` provides *cuda* and *cpu*
+configurations (adjust the Qt path inside the preset first).
 
 ### Alternative: command line
 
 ```powershell
-cmake -B build -S . -A x64 -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64" -DCUDA_ARCH=89
+cmake -B build -S . -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64" -DCUDA_ARCH=89
 cmake --build build --config Release
 ```
 
 ## Building without CUDA (CPU only)
 
-If the CUDA Toolkit is not installed, or you want a pure CPU build
-(this is also how the project builds on macOS and Linux):
+This happens automatically when no CUDA compiler is found, and is how the
+project builds on macOS. To force it:
 
 ```powershell
 cmake -B build -S . -DUSE_CUDA=OFF -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/msvc2022_64"
 cmake --build build --config Release
 ```
-
-The CUDA back-end simply disappears from the UI; the two CPU back-ends remain.
 
 ## Usage
 
@@ -108,28 +108,42 @@ GUI thread                          worker thread (QThread)
 MainWindow ── renderJob ──────────▶ RenderWorker
     ▲          benchmarkJob             │ owns FractalRenderer
     │          exportJob                │
-    └── renderDone / benchLine ◀────────┘
-        (queued signals)                 ├─ CPU: computeRows<T>() over std::thread pool
-                                         └─ CUDA: fractalKernel<T><<<...>>>
+    └── renderDone / benchmarkLine ◀────┘
+        (queued signals)                 ├─ CPU: renderRows<T, Type>() over std::thread workers
+                                         └─ CUDA: fractalKernel<T, Type><<<...>>>
                                                   + downsampleKernel on device
 ```
 
-- **At most one job is in flight**; while it runs, the newest request replaces
-  the pending one (latest-wins). A preview frame that settles with nothing
-  queued automatically triggers the full-quality frame.
-- `Types.h`, `FractalMath.h` and `ColorMap.h` are Qt-free and compile under
-  both a normal C++ compiler and nvcc. The `FR_HD` macro expands to
-  `__host__ __device__` under nvcc and to nothing otherwise, so a single
-  `fr_iterate<T>()` / `fr_shade()` implementation runs on both the CPU and the GPU.
-- The iteration is templated on the floating-point type — `fr_iterate<float>`
-  and `fr_iterate<double>` are instantiated on both back-ends, which is what
-  makes the float-vs-double GPU comparison honest.
+```
+src/Types.h            FractalParams, enums, palette names        (Qt-free, nvcc-safe)
+src/ColorMap.h         smooth coloring, palettes, box filter      (Qt-free, nvcc-safe)
+src/FractalMath.h      iterate<T, Type>(), renderPixel<T, Type>() (Qt-free, nvcc-safe)
+src/CudaFractal.*      the GPU back-end behind a Qt-free interface
+src/FractalRenderer.*  CPU back-ends, dispatch, QImage output
+src/RenderWorker.*     the worker-thread object: render / benchmark / export jobs
+src/FractalWidget.*    canvas: display, zoom / pan / hover gestures, high-DPI
+src/MainWindow.*       parameter panel and the single-job-in-flight protocol
+src/main.cpp           application entry point
+```
+
+- **At most one job is in flight.** While it runs, the newest request replaces
+  the pending one; the running CPU render is told to give up. A preview frame
+  that settles with nothing queued triggers the full-quality frame. A benchmark
+  or export requested while a render runs starts once the worker is free.
+- The shared headers compile under both a normal C++ compiler and nvcc. The
+  `FR_HD` macro expands to `__host__ __device__` under nvcc and to nothing
+  otherwise, so one `renderPixel<T, Type>()` implementation runs on both the
+  CPU and the GPU.
+- The iteration is templated on the floating-point type *and* the fractal
+  type, so the inner loop is branch-free; each back-end instantiates the ten
+  combinations and dispatches once per frame.
+- The CPU back-ends hand out rows one at a time to the worker threads, so the
+  expensive rows near the set spread evenly instead of landing on one thread.
 - Coloring and down-sampling happen on the device: the GPU returns a finished
   image, and the reported time includes the kernels **and** the device-to-host
-  copy — an honest "time to get a displayable image".
+  copy — the time to get a displayable image.
 - The CUDA and Qt layers are kept strictly separate (nvcc and Qt's MOC don't
-  mix): the GPU code talks to the app through the Qt-free `CudaFractal.h`
-  interface only.
+  mix): the GPU code talks to the app through `CudaFractal.h` only.
 
 ## Possible improvements
 

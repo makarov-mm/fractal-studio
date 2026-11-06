@@ -1,132 +1,145 @@
-// CudaFractal.cu
-// GPU back-end: one thread per (sub)pixel computes the escape-time fractal and
-// writes the final color directly. The per-pixel math lives in FractalMath.h /
-// ColorMap.h and is shared verbatim with the CPU path, so the outputs are
-// pixel-identical. The kernel is templated on the floating-point type: the
-// float instantiation is fast, the double instantiation demonstrates how
+// GPU back-end: one thread per (sub)pixel runs the shared fr::renderPixel()
+// pipeline and writes the final color. The kernel is instantiated per
+// floating-point type and per fractal type, so the device loop has no
+// runtime branches on the parameters. The double instantiation shows how
 // heavily FP64 is throttled on consumer GPUs (typically 1:32 - 1:64).
 
 #include "CudaFractal.h"
 #include "FractalMath.h"
-#include "ColorMap.h"
+
 #include <cuda_runtime.h>
-#include <cstdio>
 
-// Persistent device buffers, grown on demand so we don't cudaMalloc every frame.
-static uint32_t* g_devHi       = nullptr;   // supersampled render target
-static size_t    g_devHiCap    = 0;
-static uint32_t* g_devFinal    = nullptr;   // down-sampled final image
-static size_t    g_devFinalCap = 0;
+#include <cstddef>
 
-static void ensureCapacity(uint32_t** buf, size_t* cap, size_t count) {
-    if (count > *cap) {
-        if (*buf) cudaFree(*buf);
-        cudaMalloc(buf, count * sizeof(uint32_t));
-        *cap = count;
+namespace fr::cuda {
+
+namespace {
+
+// Device buffers grown on demand, so no cudaMalloc happens per frame.
+struct DeviceBuffer {
+    std::uint32_t *ptr = nullptr;
+    std::size_t capacity = 0;
+
+    cudaError_t reserve(std::size_t count)
+    {
+        if (count <= capacity) return cudaSuccess;
+        release();
+        const cudaError_t err = cudaMalloc(&ptr, count * sizeof(std::uint32_t));
+        if (err != cudaSuccess) {
+            ptr = nullptr;
+            return err;
+        }
+        capacity = count;
+        return cudaSuccess;
     }
+
+    void release()
+    {
+        if (ptr) cudaFree(ptr);
+        ptr = nullptr;
+        capacity = 0;
+    }
+};
+
+DeviceBuffer g_hiRes;  // (super-sampled) render target
+DeviceBuffer g_final;  // down-sampled image, used only when supersampling
+
+template <typename T, FractalType Type>
+__global__ void fractalKernel(std::uint32_t *out, FractalParams p, Grid g)
+{
+    const int px = blockIdx.x * blockDim.x + threadIdx.x;
+    const int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= g.width || py >= g.height) return;
+    out[py * g.width + px] = renderPixel<T, Type>(p, g, px, py);
+}
+
+// Box-filters the super-sampled buffer down to display resolution on the
+// device, so the PCIe transfer stays at 1x regardless of the factor.
+__global__ void downsampleKernel(const std::uint32_t *hi, std::uint32_t *out, int outWidth, int outHeight, int ss)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= outWidth || y >= outHeight) return;
+    out[y * outWidth + x] = averageBlock(hi, outWidth * ss, x * ss, y * ss, ss);
 }
 
 template <typename T>
-__global__ void fractalKernel(uint32_t* out, int width, int height,
-                              double centerX, double centerY, double scale,
-                              int maxIter, int type, int power,
-                              double juliaCX, double juliaCY,
-                              int scheme, float density, float offset) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= width || py >= height) return;
-
-    // Map the (sub)pixel to a point in the complex plane.
-    T x0 = (T)(centerX + (px - width  * 0.5) * scale);
-    T y0 = (T)(centerY + (py - height * 0.5) * scale);
-
-    T zx, zy, cx, cy;
-    if (type == (int)FractalType::Julia) {
-        zx = x0; zy = y0; cx = (T)juliaCX; cy = (T)juliaCY;
-    } else {
-        zx = (T)0; zy = (T)0; cx = x0; cy = y0;
+void launch(const FractalParams &p, const Grid &g, dim3 grid, dim3 block, std::uint32_t *out)
+{
+    switch (p.type) {
+    case FractalType::Julia:       fractalKernel<T, FractalType::Julia><<<grid, block>>>(out, p, g); break;
+    case FractalType::BurningShip: fractalKernel<T, FractalType::BurningShip><<<grid, block>>>(out, p, g); break;
+    case FractalType::Tricorn:     fractalKernel<T, FractalType::Tricorn><<<grid, block>>>(out, p, g); break;
+    case FractalType::Multibrot:   fractalKernel<T, FractalType::Multibrot><<<grid, block>>>(out, p, g); break;
+    default:                       fractalKernel<T, FractalType::Mandelbrot><<<grid, block>>>(out, p, g); break;
     }
-
-    int iter = fr_iterate<T>(type, power, maxIter, cx, cy, zx, zy);
-    int pw   = fr_effectivePower(type, power);
-    out[py * width + px] = fr_shade(iter, maxIter, (float)zx, (float)zy, pw,
-                                    scheme, density, offset);
 }
 
-// Box-filter the supersampled buffer down to display resolution on the device,
-// so the PCIe transfer stays at 1x regardless of the supersampling factor.
-__global__ void downsampleKernel(const uint32_t* hi, uint32_t* out,
-                                 int outWidth, int outHeight, int ss) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= outWidth || y >= outHeight) return;
-    out[y * outWidth + x] =
-        fr_averageBlock(hi, outWidth * ss, x * ss, y * ss, ss);
+bool fail(cudaError_t err, const char *where, std::string &error)
+{
+    error = std::string(where) + ": " + cudaGetErrorString(err);
+    return false;
 }
 
-bool cudaAvailable() {
+} // namespace
+
+bool available()
+{
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
-    return n > 0;
+    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
-void cudaRenderFractal(const FractalParams& p, uint32_t* pixels, double* elapsedMs) {
-    const int ss  = p.supersample;
-    const int hw  = p.width  * ss;
-    const int hh  = p.height * ss;
-    size_t hiCount    = (size_t)hw * hh;
-    size_t finalCount = (size_t)p.width * p.height;
-    size_t finalBytes = finalCount * sizeof(uint32_t);
+bool render(const FractalParams &p, std::uint32_t *pixels, double &elapsedMs, std::string &error)
+{
+    const int ss = p.supersample;
+    const Grid g = Grid::of(p);
+    const std::size_t hiCount = static_cast<std::size_t>(g.width) * g.height;
+    const std::size_t finalCount = static_cast<std::size_t>(p.width) * p.height;
 
-    ensureCapacity(&g_devHi, &g_devHiCap, hiCount);
-    uint32_t* renderTarget = g_devHi;
+    if (cudaError_t err = g_hiRes.reserve(hiCount); err != cudaSuccess) return fail(err, "cudaMalloc", error);
     if (ss > 1)
-        ensureCapacity(&g_devFinal, &g_devFinalCap, finalCount);
-    uint32_t* finalBuf = (ss > 1) ? g_devFinal : g_devHi;
+        if (cudaError_t err = g_final.reserve(finalCount); err != cudaSuccess) return fail(err, "cudaMalloc", error);
+    std::uint32_t *finalBuf = (ss > 1) ? g_final.ptr : g_hiRes.ptr;
 
-    double scale = p.spanX / hw;
-
-    dim3 block(16, 16);
-    dim3 grid((hw + block.x - 1) / block.x,
-              (hh + block.y - 1) / block.y);
+    const dim3 block(16, 16);
+    const dim3 grid((g.width + block.x - 1) / block.x, (g.height + block.y - 1) / block.y);
 
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
 
-    // Bracket the kernels and the device-to-host copy: the reported time is
-    // the honest "time to obtain a displayable image on the host".
+    // The events bracket the kernels and the device-to-host copy: the
+    // reported time is the time to obtain a displayable image on the host.
     cudaEventRecord(start);
-
     if (p.doublePrecision)
-        fractalKernel<double><<<grid, block>>>(renderTarget, hw, hh,
-            p.centerX, p.centerY, scale, p.maxIter, (int)p.type, p.power,
-            p.juliaCX, p.juliaCY, p.colorScheme, p.colorDensity, p.colorOffset);
+        launch<double>(p, g, grid, block, g_hiRes.ptr);
     else
-        fractalKernel<float><<<grid, block>>>(renderTarget, hw, hh,
-            p.centerX, p.centerY, scale, p.maxIter, (int)p.type, p.power,
-            p.juliaCX, p.juliaCY, p.colorScheme, p.colorDensity, p.colorOffset);
+        launch<float>(p, g, grid, block, g_hiRes.ptr);
 
     if (ss > 1) {
-        dim3 dgrid((p.width  + block.x - 1) / block.x,
-                   (p.height + block.y - 1) / block.y);
-        downsampleKernel<<<dgrid, block>>>(g_devHi, g_devFinal,
-                                           p.width, p.height, ss);
+        const dim3 dgrid((p.width + block.x - 1) / block.x, (p.height + block.y - 1) / block.y);
+        downsampleKernel<<<dgrid, block>>>(g_hiRes.ptr, g_final.ptr, p.width, p.height, ss);
     }
-
-    cudaMemcpy(pixels, finalBuf, finalBytes, cudaMemcpyDeviceToHost);
+    cudaError_t err = cudaMemcpy(pixels, finalBuf, finalCount * sizeof(std::uint32_t), cudaMemcpyDeviceToHost);
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);
 
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, start, stop);
-    *elapsedMs = (double)ms;
-
+    elapsedMs = ms;
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
+
+    // A failed kernel launch surfaces through the copy or the sticky error.
+    if (err == cudaSuccess) err = cudaGetLastError();
+    if (err != cudaSuccess) return fail(err, "render", error);
+    return true;
 }
 
-void cudaShutdown() {
-    if (g_devHi)    { cudaFree(g_devHi);    g_devHi    = nullptr; g_devHiCap    = 0; }
-    if (g_devFinal) { cudaFree(g_devFinal); g_devFinal = nullptr; g_devFinalCap = 0; }
+void shutdown()
+{
+    g_hiRes.release();
+    g_final.release();
 }
+
+} // namespace fr::cuda

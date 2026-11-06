@@ -1,12 +1,10 @@
 {
   "version": 3,
-  "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
   "configurePresets": [
     {
-      "name": "vs2022-cuda",
-      "displayName": "Visual Studio (x64, CUDA)",
-      "generator": "Visual Studio 17 2022",
-      "architecture": "x64",
+      "name": "cuda",
+      "displayName": "Visual Studio (x64, CUDA if available)",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_PREFIX_PATH": "C:/Qt/6.7.2/msvc2022_64",
@@ -15,10 +13,8 @@
       }
     },
     {
-      "name": "vs2022-cpu",
+      "name": "cpu",
       "displayName": "Visual Studio (x64, CPU only)",
-      "generator": "Visual Studio 17 2022",
-      "architecture": "x64",
       "binaryDir": "${sourceDir}/build-cpu",
       "cacheVariables": {
         "CMAKE_PREFIX_PATH": "C:/Qt/6.7.2/msvc2022_64",
@@ -27,15 +23,7 @@
     }
   ],
   "buildPresets": [
-    {
-      "name": "cuda-release",
-      "configurePreset": "vs2022-cuda",
-      "configuration": "Release"
-    },
-    {
-      "name": "cpu-release",
-      "configurePreset": "vs2022-cpu",
-      "configuration": "Release"
-    }
+    { "name": "cuda-release", "configurePreset": "cuda", "configuration": "Release" },
+    { "name": "cpu-release", "configurePreset": "cpu", "configuration": "Release" }
   ]
 }

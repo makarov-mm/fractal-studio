@@ -1,173 +1,152 @@
 #include "FractalRenderer.h"
-#include "FractalMath.h"
-#include "ColorMap.h"
 
-#include <chrono>
-#include <thread>
-#include <algorithm>
-#include <functional>
-#include <cstring>
-#include <cmath>
+#include "FractalMath.h"
 
 #ifdef HAVE_CUDA
 #include "CudaFractal.h"
 #endif
 
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <thread>
+
+namespace fr {
+
 namespace {
 
-// Compute a horizontal band of rows [yStart, yEnd) on the CPU into a buffer
-// of size (p.width * ss) x (p.height * ss). Same math and coloring as the
-// CUDA kernel (FractalMath.h / ColorMap.h), so output matches pixel for pixel.
+template <typename T, FractalType Type>
+void renderRow(const FractalParams &p, const Grid &g, std::uint32_t *row, int py)
+{
+    for (int px = 0; px < g.width; ++px) row[px] = renderPixel<T, Type>(p, g, px, py);
+}
+
+using RowFn = void (*)(const FractalParams &, const Grid &, std::uint32_t *, int);
+
 template <typename T>
-void computeRows(const FractalParams& p, uint32_t* out, int yStart, int yEnd) {
-    const int    ss     = p.supersample;
-    const int    width  = p.width  * ss;
-    const int    height = p.height * ss;
-    const double scale  = p.spanX / width;
-    const int    type   = (int)p.type;
-    const int    pw     = fr_effectivePower(type, p.power);
-
-    for (int py = yStart; py < yEnd; ++py) {
-        for (int px = 0; px < width; ++px) {
-            T x0 = (T)(p.centerX + (px - width  * 0.5) * scale);
-            T y0 = (T)(p.centerY + (py - height * 0.5) * scale);
-
-            T zx, zy, cx, cy;
-            if (type == (int)FractalType::Julia) {
-                zx = x0; zy = y0; cx = (T)p.juliaCX; cy = (T)p.juliaCY;
-            } else {
-                zx = (T)0; zy = (T)0; cx = x0; cy = y0;
-            }
-
-            int iter = fr_iterate<T>(type, p.power, p.maxIter, cx, cy, zx, zy);
-            out[py * width + px] = fr_shade(iter, p.maxIter,
-                                            (float)zx, (float)zy, pw,
-                                            p.colorScheme, p.colorDensity,
-                                            p.colorOffset);
-        }
+RowFn rowFunction(FractalType type)
+{
+    switch (type) {
+    case FractalType::Julia:       return &renderRow<T, FractalType::Julia>;
+    case FractalType::BurningShip: return &renderRow<T, FractalType::BurningShip>;
+    case FractalType::Tricorn:     return &renderRow<T, FractalType::Tricorn>;
+    case FractalType::Multibrot:   return &renderRow<T, FractalType::Multibrot>;
+    default:                       return &renderRow<T, FractalType::Mandelbrot>;
     }
 }
 
-using RowFn = void (*)(const FractalParams&, uint32_t*, int, int);
+RowFn rowFunction(const FractalParams &p)
+{
+    return p.doublePrecision ? rowFunction<double>(p.type) : rowFunction<float>(p.type);
+}
 
-RowFn pickRowFn(const FractalParams& p) {
-    return p.doublePrecision ? &computeRows<double> : &computeRows<float>;
+// Renders every row of the grid into `target` with `threads` workers. Rows
+// are handed out one at a time, so the expensive rows (near the set) spread
+// evenly over the workers. Returns false if cancelled midway.
+bool renderRows(const FractalParams &p, const Grid &g, std::uint32_t *target, int threads,
+                const std::atomic<bool> &cancel)
+{
+    const RowFn row = rowFunction(p);
+    std::atomic<int> nextRow{0};
+    const auto work = [&] {
+        for (int py = nextRow.fetch_add(1, std::memory_order_relaxed); py < g.height;
+             py = nextRow.fetch_add(1, std::memory_order_relaxed)) {
+            if (cancel.load(std::memory_order_relaxed)) return;
+            row(p, g, target + static_cast<std::size_t>(py) * g.width, py);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(std::max(0, threads - 1)));
+    for (int i = 1; i < threads; ++i) pool.emplace_back(work);
+    work(); // the calling thread is a worker too
+    for (std::thread &t : pool) t.join();
+    return !cancel.load(std::memory_order_relaxed);
+}
+
+std::uint32_t *pixelsOf(QImage &image)
+{
+    // Format_RGB32 rows are exactly width * 4 bytes, so the image is one
+    // contiguous 0xAARRGGBB buffer and the back-ends can write into it.
+    return reinterpret_cast<std::uint32_t *>(image.bits());
 }
 
 } // namespace
 
-RenderResult FractalRenderer::renderCpu(const FractalParams& p, bool multiThreaded) {
-    const int ss     = p.supersample;
-    const int height = p.height * ss;
-
-    m_buffer.assign((size_t)p.width * p.height, 0u);
-    uint32_t* target = m_buffer.data();
-    if (ss > 1) {
-        m_hiBuffer.assign((size_t)p.width * ss * height, 0u);
-        target = m_hiBuffer.data();
-    }
-
-    RowFn rows = pickRowFn(p);
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-
-    if (!multiThreaded) {
-        rows(p, target, 0, height);
-    } else {
-        unsigned hw = std::thread::hardware_concurrency();
-        if (hw == 0) hw = 4;
-        int nThreads = (int)hw;
-
-        std::vector<std::thread> pool;
-        int rowsPer = (height + nThreads - 1) / nThreads;
-        for (int t = 0; t < nThreads; ++t) {
-            int ys = t * rowsPer;
-            int ye = std::min(height, ys + rowsPer);
-            if (ys >= ye) break;
-            pool.emplace_back(rows, std::cref(p), target, ys, ye);
-        }
-        for (auto& th : pool) th.join();
-    }
-
-    if (ss > 1)
-        downsample(p);   // included in the timing: it is part of the work
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    RenderResult r;
-    r.image        = bufferToImage(p);
-    r.milliseconds = ms;
-    r.backendName  = multiThreaded ? "CPU (multi-threaded)" : "CPU (single-threaded)";
-    r.ok           = true;
-    return r;
-}
-
-#ifdef HAVE_CUDA
-RenderResult FractalRenderer::renderCuda(const FractalParams& p) {
-    m_buffer.assign((size_t)p.width * p.height, 0u);
-
-    // The GPU path supersamples and down-samples entirely on the device, so
-    // the PCIe transfer is always just the final image.
-    double ms = 0.0;
-    cudaRenderFractal(p, m_buffer.data(), &ms);
-
-    RenderResult r;
-    r.image        = bufferToImage(p);
-    r.milliseconds = ms;
-    r.backendName  = "CUDA (GPU)";
-    r.ok           = true;
-    return r;
-}
-#endif
-
-// Box-filter the supersampled buffer down to the display resolution.
-void FractalRenderer::downsample(const FractalParams& p) {
+RenderResult FractalRenderer::renderCpu(const FractalParams &p, bool multiThreaded, const std::atomic<bool> &cancel)
+{
     const int ss = p.supersample;
-    const int hw = p.width * ss;
-    for (int y = 0; y < p.height; ++y)
-        for (int x = 0; x < p.width; ++x)
-            m_buffer[(size_t)y * p.width + x] =
-                fr_averageBlock(m_hiBuffer.data(), hw, x * ss, y * ss, ss);
-}
+    const Grid g = Grid::of(p);
+    const int threads = multiThreaded ? static_cast<int>(std::max(1u, std::thread::hardware_concurrency())) : 1;
 
-QImage FractalRenderer::bufferToImage(const FractalParams& p) {
-    QImage img(p.width, p.height, QImage::Format_RGB32);
-    for (int y = 0; y < p.height; ++y) {
-        std::memcpy(img.scanLine(y),
-                    m_buffer.data() + (size_t)y * p.width,
-                    (size_t)p.width * sizeof(uint32_t));
+    RenderResult r;
+    r.image = QImage(p.width, p.height, QImage::Format_RGB32);
+    r.backendName = backendName(multiThreaded ? Backend::CpuMulti : Backend::CpuSingle);
+    std::uint32_t *out = pixelsOf(r.image);
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::uint32_t *target = out;
+    if (ss > 1) {
+        m_hiRes.resize(static_cast<std::size_t>(g.width) * g.height);
+        target = m_hiRes.data();
     }
-    return img;
+    if (!renderRows(p, g, target, threads, cancel)) {
+        r.cancelled = true;
+        return r;
+    }
+    if (ss > 1) { // part of the work, so inside the timing
+        for (int y = 0; y < p.height; ++y)
+            for (int x = 0; x < p.width; ++x)
+                out[static_cast<std::size_t>(y) * p.width + x] = averageBlock(m_hiRes.data(), g.width, x * ss, y * ss, ss);
+    }
+
+    r.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    r.ok = true;
+    return r;
 }
 
-RenderResult FractalRenderer::render(const FractalParams& p, Backend backend) {
-    switch (backend) {
-        case Backend::CpuSingle: return renderCpu(p, false);
-        case Backend::CpuMulti:  return renderCpu(p, true);
-        case Backend::Cuda:
+RenderResult FractalRenderer::renderCuda([[maybe_unused]] const FractalParams &p)
+{
+    RenderResult r;
+    r.backendName = backendName(Backend::Cuda);
 #ifdef HAVE_CUDA
-            return renderCuda(p);
+    r.image = QImage(p.width, p.height, QImage::Format_RGB32);
+    std::string error;
+    r.ok = cuda::render(p, pixelsOf(r.image), r.milliseconds, error);
+    if (!r.ok) r.error = QString::fromStdString(error);
 #else
-            return renderCpu(p, true);   // graceful fallback if built without CUDA
+    r.error = QStringLiteral("built without CUDA");
 #endif
+    return r;
+}
+
+RenderResult FractalRenderer::render(const FractalParams &p, Backend backend, const std::atomic<bool> &cancel)
+{
+    switch (backend) {
+    case Backend::CpuSingle: return renderCpu(p, false, cancel);
+    case Backend::CpuMulti:  return renderCpu(p, true, cancel);
+    case Backend::Cuda:      return renderCuda(p);
     }
     return {};
 }
 
-bool FractalRenderer::cudaSupported() {
+bool FractalRenderer::cudaSupported()
+{
 #ifdef HAVE_CUDA
-    return cudaAvailable();
+    return cuda::available();
 #else
     return false;
 #endif
 }
 
-QString FractalRenderer::backendName(Backend b) {
+QString FractalRenderer::backendName(Backend b)
+{
     switch (b) {
-        case Backend::CpuSingle: return "CPU (single-threaded)";
-        case Backend::CpuMulti:  return "CPU (multi-threaded)";
-        case Backend::Cuda:      return "CUDA (GPU)";
+    case Backend::CpuSingle: return QStringLiteral("CPU (single-threaded)");
+    case Backend::CpuMulti:  return QStringLiteral("CPU (multi-threaded)");
+    case Backend::Cuda:      return QStringLiteral("CUDA (GPU)");
     }
-    return "unknown";
+    return QStringLiteral("unknown");
 }
+
+} // namespace fr

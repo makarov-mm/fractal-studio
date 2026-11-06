@@ -1,89 +1,119 @@
+// Parameter panel, canvas, status bar and the single-job-in-flight protocol
+// with the render thread.
 #pragma once
+
+#include "FractalRenderer.h"
+#include "Types.h"
+
 #include <QMainWindow>
 #include <QStringList>
 #include <QThread>
-#include "Types.h"
-#include "FractalRenderer.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+
+class QComboBox;
+class QDoubleSpinBox;
+class QLabel;
+class QPushButton;
+class QSlider;
+class QSpinBox;
+
+namespace fr {
 
 class FractalWidget;
 class RenderWorker;
-class QComboBox;
-class QSpinBox;
-class QDoubleSpinBox;
-class QSlider;
-class QLabel;
-class QPushButton;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    MainWindow();
     ~MainWindow() override;
 
 signals:
-    // Jobs posted to the RenderWorker thread (queued connections).
-    void renderJob(FractalParams p, Backend backend, bool preview);
-    void benchmarkJob(FractalParams p, int repeats);
-    void exportJob(FractalParams p, Backend backend, QString path);
-
-private slots:
-    void onControlsChanged();
-    void onFractalTypeChanged();
-    void onBenchmark();
-    void onResetView();
-    void onExport();
-    void onZoom(QPointF widgetPos, double factor);
-    void onPan(QPoint deltaPixels);
-    void onCanvasResized(QSize newSize);
-    void onHovered(QPointF widgetPos);
-    void onJuliaSeedPicked(QPointF widgetPos);
-
-    void onRenderDone(RenderResult result, bool preview);
-    void onBenchLine(QString line);
-    void onBenchDone(RenderResult lastResult);
-    void onExportDone(bool ok, QString path, double milliseconds);
+    // Jobs posted to the worker thread.
+    void renderJob(fr::FractalParams p, fr::Backend backend, bool preview, std::uint64_t job);
+    void benchmarkJob(fr::FractalParams p, int repeats);
+    void exportJob(fr::FractalParams p, fr::Backend backend, QString path);
 
 private:
-    Backend currentBackend() const;
-    void    pullParamsFromControls();
-    void    resetViewForType();
-    void    scheduleRender(bool preview);   // latest-wins coalescing
-    void    dispatch(const FractalParams& p, Backend b, bool preview);
-    void    setUiBusy(bool busy);           // for benchmark / export
-    QPointF widgetToComplex(QPointF pos) const;
+    enum class Activity { Idle, Render, Benchmark, Export };
+
+    struct PendingRender {
+        FractalParams params;
+        Backend backend;
+        bool preview;
+        std::uint64_t job;
+    };
+
+    // setup
+    QWidget *buildPanel();
+    void startWorker();
+    void connectControls();
+
+    // view
+    [[nodiscard]] Backend currentBackend() const;
+    [[nodiscard]] QPointF toComplex(QPointF devicePos) const;
+    void readControls();
+    void resetView();
+    void updateZoomLabel();
+
+    // jobs
+    void requestRender(bool preview);
+    void dispatch(const PendingRender &r);
+    void startBenchmark();
+    void startExport(const FractalParams &p, const QString &path);
+    void setActivity(Activity a);
+    void onIdle();
+
+    // slots
+    void onControlsChanged();
+    void onTypeChanged();
+    void onBenchmark();
+    void onExport();
+    void onZoom(QPointF devicePos, double factor);
+    void onPan(QPointF deviceDelta);
+    void onCanvasResized(QSize deviceSize);
+    void onHovered(QPointF devicePos);
+    void onJuliaSeedPicked(QPointF devicePos);
+    void onRenderDone(const RenderResult &result, bool preview, std::uint64_t job);
+    void onBenchmarkLine(const QString &line);
+    void onBenchmarkDone(const RenderResult &last);
+    void onExportDone(bool ok, const QString &path, double milliseconds);
 
     FractalParams m_params;
 
-    // Worker thread ---------------------------------------------------------
-    QThread       m_thread;
-    RenderWorker* m_worker = nullptr;
-    bool          m_busy         = false;   // a job is in flight
-    bool          m_pendingValid = false;   // a newer request is waiting
-    FractalParams m_pendingParams;
-    Backend       m_pendingBackend = Backend::CpuSingle;
-    bool          m_pendingPreview = false;
+    // worker thread
+    QThread m_thread;
+    RenderWorker *m_worker = nullptr;
+    Activity m_activity = Activity::Idle;
+    std::uint64_t m_jobCounter = 0;         // id of the newest render request
+    std::optional<PendingRender> m_pending; // newest request made while busy
+    std::function<void()> m_deferred;       // benchmark / export asked for while busy
+    bool m_viewSharp = false;               // the canvas shows a full-resolution frame
 
-    // Widgets ----------------------------------------------------------------
-    FractalWidget*  m_canvas       = nullptr;
-    QComboBox*      m_typeCombo    = nullptr;
-    QSpinBox*       m_powerSpin    = nullptr;
-    QDoubleSpinBox* m_juliaCX      = nullptr;
-    QDoubleSpinBox* m_juliaCY      = nullptr;
-    QSpinBox*       m_iterSpin     = nullptr;
-    QComboBox*      m_precCombo    = nullptr;
-    QComboBox*      m_ssCombo      = nullptr;
-    QComboBox*      m_backendCombo = nullptr;
-    QComboBox*      m_colorCombo   = nullptr;
-    QSlider*        m_densitySlider= nullptr;
-    QSlider*        m_offsetSlider = nullptr;
-    QPushButton*    m_benchButton  = nullptr;
-    QPushButton*    m_exportButton = nullptr;
-    QComboBox*      m_exportScale  = nullptr;
-    QLabel*         m_timingLabel  = nullptr;
-    QLabel*         m_benchLabel   = nullptr;
-    QLabel*         m_coordLabel   = nullptr;
-    QLabel*         m_zoomLabel    = nullptr;
-
+    // widgets
+    FractalWidget *m_canvas = nullptr;
+    QComboBox *m_typeCombo = nullptr;
+    QSpinBox *m_powerSpin = nullptr;
+    QDoubleSpinBox *m_juliaRe = nullptr;
+    QDoubleSpinBox *m_juliaIm = nullptr;
+    QSpinBox *m_iterSpin = nullptr;
+    QComboBox *m_precisionCombo = nullptr;
+    QComboBox *m_aaCombo = nullptr;
+    QComboBox *m_backendCombo = nullptr;
+    QComboBox *m_paletteCombo = nullptr;
+    QSlider *m_densitySlider = nullptr;
+    QSlider *m_offsetSlider = nullptr;
+    QPushButton *m_benchButton = nullptr;
+    QPushButton *m_exportButton = nullptr;
+    QComboBox *m_exportScale = nullptr;
+    QLabel *m_timingLabel = nullptr;
+    QLabel *m_benchLabel = nullptr;
+    QLabel *m_coordLabel = nullptr;
+    QLabel *m_zoomLabel = nullptr;
     QStringList m_benchLines;
-    bool m_suppress = false;        // guard against re-entrant renders during setup
 };
+
+} // namespace fr

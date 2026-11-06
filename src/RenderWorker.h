@@ -1,33 +1,58 @@
+// Lives on a dedicated QThread and owns the only FractalRenderer, so heavy
+// CPU renders never block the GUI. MainWindow talks to it through queued
+// signal/slot connections and keeps at most one job in flight.
 #pragma once
-#include "Types.h"
-#include "FractalRenderer.h"
-#include <QObject>
 
-// Lives on a dedicated QThread and owns the only FractalRenderer instance, so
-// heavy CPU renders never block the GUI. The MainWindow talks to it purely
-// through queued signal/slot connections and keeps at most one job in flight
-// (latest-wins coalescing happens on the GUI side).
+#include "FractalRenderer.h"
+#include "Types.h"
+
+#include <QObject>
+#include <QString>
+
+#include <atomic>
+#include <cstdint>
+
+namespace fr {
+
 class RenderWorker : public QObject {
     Q_OBJECT
+public:
+    // Thread-safe. Marks `newestJob` as the request that matters: a running
+    // interactive render with a different id gives up at the next row.
+    void supersede(std::uint64_t newestJob);
+
+    // Thread-safe. Aborts whatever is running so the thread can quit.
+    void shutdown();
+
+    // Thread-safe. Scale factor stamped on produced images, so the canvas
+    // can show them 1:1 on a high-DPI screen without copying them.
+    void setDevicePixelRatio(double dpr);
+
 public slots:
-    // Renders `p` with the given back-end. `preview` is echoed back so the
-    // GUI can distinguish quick half-resolution previews from final frames.
-    void doRender(FractalParams p, Backend backend, bool preview);
+    // Interactive render; `preview` and `job` are echoed back in renderDone.
+    void render(fr::FractalParams p, fr::Backend backend, bool preview, std::uint64_t job);
 
-    // Runs every back-end `repeats` times on the same parameters and reports
-    // the best time per back-end, streaming one line per back-end so the UI
-    // updates progressively.
-    void doBenchmark(FractalParams p, int repeats);
+    // Renders with every back-end `repeats` times and reports the best time
+    // per back-end, one line at a time so the UI updates progressively.
+    void benchmark(fr::FractalParams p, int repeats);
 
-    // Renders `p` (already scaled to the export resolution) and saves a PNG.
-    void doExport(FractalParams p, Backend backend, QString path);
+    // Renders `p` (already scaled to the export size) and saves a PNG.
+    void exportPng(fr::FractalParams p, fr::Backend backend, QString path);
 
 signals:
-    void renderDone(RenderResult result, bool preview);
-    void benchLine(QString richTextLine);
-    void benchDone(RenderResult lastResult);
+    void renderDone(fr::RenderResult result, bool preview, std::uint64_t job);
+    void benchmarkLine(QString richText);
+    void benchmarkDone(fr::RenderResult lastResult);
     void exportDone(bool ok, QString path, double milliseconds);
 
 private:
     FractalRenderer m_renderer;
+    std::atomic<std::uint64_t> m_newestJob{0};
+    std::atomic<bool> m_cancel{false}; // interactive renders
+    std::atomic<bool> m_abort{false};  // everything, at shutdown
+    std::atomic<double> m_dpr{1.0};
+
+    RenderResult renderStamped(const FractalParams &p, Backend backend, const std::atomic<bool> &cancel);
 };
+
+} // namespace fr

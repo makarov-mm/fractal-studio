@@ -1,68 +1,98 @@
 #include "FractalWidget.h"
-#include <QPainter>
-#include <QWheelEvent>
+
+#include <QEvent>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QResizeEvent>
+#include <QWheelEvent>
+
 #include <cmath>
 
-FractalWidget::FractalWidget(QWidget* parent) : QWidget(parent) {
+namespace fr {
+
+FractalWidget::FractalWidget(QWidget *parent)
+    : QWidget(parent)
+{
     setMinimumSize(320, 240);
     setCursor(Qt::CrossCursor);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
-    setMouseTracking(true);   // hover coordinates without a button pressed
+    setMouseTracking(true); // hover coordinates without a button pressed
 }
 
-void FractalWidget::setImage(const QImage& img) {
-    m_image = img;
+QSize FractalWidget::deviceSize() const
+{
+    const qreal dpr = devicePixelRatio();
+    return {qRound(width() * dpr), qRound(height() * dpr)};
+}
+
+void FractalWidget::setImage(const QImage &image)
+{
+    m_image = image;
+    // A full-size frame maps 1:1 onto device pixels; a preview is smaller
+    // and gets stretched in paintEvent either way.
+    m_image.setDevicePixelRatio(devicePixelRatio());
     update();
 }
 
-void FractalWidget::paintEvent(QPaintEvent*) {
-    QPainter p(this);
-    p.fillRect(rect(), Qt::black);
+void FractalWidget::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.fillRect(rect(), Qt::black);
     if (m_image.isNull()) return;
 
-    if (m_image.size() == size()) {
-        p.drawImage(0, 0, m_image);          // 1:1 full-quality frame
+    if (m_image.size() == deviceSize()) {
+        painter.drawImage(0, 0, m_image); // sharp, one image pixel per device pixel
     } else {
-        // Half-resolution preview (or a stale frame right after a resize):
-        // stretch it to fill the widget until the sharp frame arrives.
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.drawImage(rect(), m_image);
+        // Half-resolution preview, or a stale frame right after a resize:
+        // stretch it over the widget until the sharp frame arrives.
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.drawImage(rect(), m_image);
     }
 }
 
-void FractalWidget::resizeEvent(QResizeEvent* e) {
+void FractalWidget::resizeEvent(QResizeEvent *e)
+{
     QWidget::resizeEvent(e);
-    emit canvasResized(e->size());
+    emit canvasResized(deviceSize());
 }
 
-void FractalWidget::wheelEvent(QWheelEvent* e) {
-    double steps  = e->angleDelta().y() / 120.0;
-    // Wheel up -> zoom in: factor < 1 shrinks the visible span.
-    double factor = std::pow(1.2, -steps);
-    emit zoomRequested(e->position(), factor);
+bool FractalWidget::event(QEvent *e)
+{
+    // Moving the window to a screen with another scale factor changes the
+    // device size without a resize.
+    if (e->type() == QEvent::DevicePixelRatioChange) emit canvasResized(deviceSize());
+    return QWidget::event(e);
 }
 
-void FractalWidget::mousePressEvent(QMouseEvent* e) {
+void FractalWidget::wheelEvent(QWheelEvent *e)
+{
+    const double steps = e->angleDelta().y() / 120.0;
+    // Wheel up -> zoom in: a factor < 1 shrinks the visible span.
+    emit zoomRequested(toDevice(e->position()), std::pow(1.2, -steps));
+}
+
+void FractalWidget::mousePressEvent(QMouseEvent *e)
+{
     if (e->button() == Qt::LeftButton) {
-        m_dragging  = true;
-        m_lastMouse = e->pos();
+        m_dragging = true;
+        m_lastMouse = e->position();
     } else if (e->button() == Qt::RightButton) {
-        emit juliaSeedPicked(e->position());
+        emit juliaSeedPicked(toDevice(e->position()));
     }
 }
 
-void FractalWidget::mouseMoveEvent(QMouseEvent* e) {
+void FractalWidget::mouseMoveEvent(QMouseEvent *e)
+{
     if (m_dragging) {
-        QPoint delta = e->pos() - m_lastMouse;
-        m_lastMouse  = e->pos();
-        emit panRequested(delta);
+        emit panRequested(toDevice(e->position() - m_lastMouse));
+        m_lastMouse = e->position();
     }
-    emit hovered(e->position());
+    emit hovered(toDevice(e->position()));
 }
 
-void FractalWidget::mouseReleaseEvent(QMouseEvent* e) {
-    if (e->button() == Qt::LeftButton)
-        m_dragging = false;
+void FractalWidget::mouseReleaseEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton) m_dragging = false;
 }
+
+} // namespace fr

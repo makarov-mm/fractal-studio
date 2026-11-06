@@ -1,495 +1,539 @@
 #include "MainWindow.h"
+
 #include "FractalWidget.h"
 #include "RenderWorker.h"
 
-#include <QWidget>
 #include <QComboBox>
-#include <QSpinBox>
+#include <QDateTime>
 #include <QDoubleSpinBox>
-#include <QSlider>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QFrame>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QKeySequence>
 #include <QLabel>
 #include <QPushButton>
-#include <QGroupBox>
-#include <QFormLayout>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QFrame>
-#include <QFileDialog>
 #include <QShortcut>
-#include <QKeySequence>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
-#include <QDateTime>
+#include <QVBoxLayout>
+
 #include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <utility>
 
-MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
-    setWindowTitle("Fractal Studio — CPU vs CUDA");
+namespace fr {
 
-    m_suppress = true;
+namespace {
 
-    // ---- Canvas ------------------------------------------------------------
-    m_canvas = new FractalWidget(this);
+constexpr int kBenchmarkRepeats = 3;
+constexpr int kPanelWidth = 300;
+constexpr int kStatusMessageMs = 6000;
 
-    // ---- Fractal group -----------------------------------------------------
+QString ms(double value, int decimals = 2)
+{
+    return QString::number(value, 'f', decimals);
+}
+
+} // namespace
+
+MainWindow::MainWindow()
+{
+    setWindowTitle(QStringLiteral("Fractal Studio — CPU vs CUDA"));
+
+    m_canvas = new FractalWidget;
+
+    auto *central = new QWidget;
+    auto *layout = new QHBoxLayout(central);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(buildPanel());
+    layout->addWidget(m_canvas, 1);
+    setCentralWidget(central);
+    resize(1200, 760);
+
+    m_coordLabel = new QLabel(QStringLiteral("c = —"));
+    m_zoomLabel = new QLabel;
+    statusBar()->addWidget(m_coordLabel, 1);
+    statusBar()->addPermanentWidget(m_zoomLabel);
+    updateZoomLabel();
+
+    startWorker();
+    connectControls();
+    // The canvas' first resize (on show) triggers the initial render.
+}
+
+MainWindow::~MainWindow()
+{
+    m_worker->shutdown(); // abandons a long CPU render instead of waiting for it
+    m_thread.quit();
+    m_thread.wait();
+}
+
+// ---- setup ------------------------------------------------------------------
+
+QWidget *MainWindow::buildPanel()
+{
+    // fractal
     m_typeCombo = new QComboBox;
-    m_typeCombo->addItem("Mandelbrot",   (int)FractalType::Mandelbrot);
-    m_typeCombo->addItem("Julia",        (int)FractalType::Julia);
-    m_typeCombo->addItem("Burning Ship", (int)FractalType::BurningShip);
-    m_typeCombo->addItem("Tricorn",      (int)FractalType::Tricorn);
-    m_typeCombo->addItem("Multibrot",    (int)FractalType::Multibrot);
+    for (int i = 0; i < static_cast<int>(std::size(kFractalNames)); ++i)
+        m_typeCombo->addItem(QString::fromUtf8(kFractalNames[i]), i);
 
     m_powerSpin = new QSpinBox;
     m_powerSpin->setRange(3, 8);
     m_powerSpin->setValue(m_params.power);
-    m_powerSpin->setToolTip("Exponent n of z\u207F + c (Multibrot only)");
+    m_powerSpin->setToolTip(QStringLiteral("Exponent n of zⁿ + c (Multibrot only)"));
     m_powerSpin->setEnabled(false);
 
-    m_juliaCX = new QDoubleSpinBox;
-    m_juliaCX->setRange(-2.0, 2.0);
-    m_juliaCX->setSingleStep(0.01);
-    m_juliaCX->setDecimals(4);
-    m_juliaCX->setValue(m_params.juliaCX);
-    m_juliaCX->setEnabled(false);
+    const auto juliaSpin = [](double value) {
+        auto *spin = new QDoubleSpinBox;
+        spin->setRange(-2.0, 2.0);
+        spin->setSingleStep(0.01);
+        spin->setDecimals(4);
+        spin->setValue(value);
+        spin->setEnabled(false);
+        return spin;
+    };
+    m_juliaRe = juliaSpin(m_params.juliaCX);
+    m_juliaIm = juliaSpin(m_params.juliaCY);
 
-    m_juliaCY = new QDoubleSpinBox;
-    m_juliaCY->setRange(-2.0, 2.0);
-    m_juliaCY->setSingleStep(0.01);
-    m_juliaCY->setDecimals(4);
-    m_juliaCY->setValue(m_params.juliaCY);
-    m_juliaCY->setEnabled(false);
-
-    auto* fractalForm = new QFormLayout;
-    fractalForm->addRow("Fractal",   m_typeCombo);
-    fractalForm->addRow("Power n",   m_powerSpin);
-    fractalForm->addRow("Julia cRe", m_juliaCX);
-    fractalForm->addRow("Julia cIm", m_juliaCY);
-    auto* fractalBox = new QGroupBox("Fractal");
+    auto *fractalForm = new QFormLayout;
+    fractalForm->addRow(QStringLiteral("Fractal"), m_typeCombo);
+    fractalForm->addRow(QStringLiteral("Power n"), m_powerSpin);
+    fractalForm->addRow(QStringLiteral("Julia cRe"), m_juliaRe);
+    fractalForm->addRow(QStringLiteral("Julia cIm"), m_juliaIm);
+    auto *fractalBox = new QGroupBox(QStringLiteral("Fractal"));
     fractalBox->setLayout(fractalForm);
 
-    // ---- Rendering group ----------------------------------------------------
+    // rendering
     m_iterSpin = new QSpinBox;
     m_iterSpin->setRange(10, 20000);
     m_iterSpin->setSingleStep(50);
     m_iterSpin->setValue(m_params.maxIter);
 
-    m_precCombo = new QComboBox;
-    m_precCombo->addItem("float (fast)");
-    m_precCombo->addItem("double (deep zoom)");
-    m_precCombo->setToolTip("float bottoms out around span 1e-5;\n"
-                            "double reaches ~1e-13 but is heavily\n"
-                            "throttled on consumer GPUs (FP64 \u2248 1:64)");
+    m_precisionCombo = new QComboBox;
+    m_precisionCombo->addItems({QStringLiteral("float (fast)"), QStringLiteral("double (deep zoom)")});
+    m_precisionCombo->setToolTip(QStringLiteral("float bottoms out around span 1e-5;\n"
+                                                "double reaches ~1e-13 but is heavily\n"
+                                                "throttled on consumer GPUs (FP64 ≈ 1:64)"));
 
-    m_ssCombo = new QComboBox;
-    m_ssCombo->addItem("Off");
-    m_ssCombo->addItem("2\u00D72");
-    m_ssCombo->setToolTip("Ordered supersampling: renders at 2\u00D7 resolution\n"
-                          "and box-filters down (4\u00D7 the work)");
+    m_aaCombo = new QComboBox;
+    m_aaCombo->addItems({QStringLiteral("Off"), QStringLiteral("2×2")});
+    m_aaCombo->setToolTip(QStringLiteral("Ordered supersampling: renders at 2× resolution\n"
+                                         "and box-filters down (4× the work)"));
 
     m_backendCombo = new QComboBox;
-    m_backendCombo->addItem("CPU (single-threaded)", (int)Backend::CpuSingle);
-    m_backendCombo->addItem("CPU (multi-threaded)",  (int)Backend::CpuMulti);
-    if (FractalRenderer::cudaSupported())
-        m_backendCombo->addItem("CUDA (GPU)", (int)Backend::Cuda);
+    for (Backend b : {Backend::CpuSingle, Backend::CpuMulti})
+        m_backendCombo->addItem(FractalRenderer::backendName(b), static_cast<int>(b));
+    if (FractalRenderer::cudaSupported()) {
+        m_backendCombo->addItem(FractalRenderer::backendName(Backend::Cuda), static_cast<int>(Backend::Cuda));
+        m_backendCombo->setCurrentIndex(m_backendCombo->count() - 1); // prefer the GPU
+    }
 
-    // Prefer CUDA by default when it is available.
-    int cudaIdx = m_backendCombo->findData((int)Backend::Cuda);
-    if (cudaIdx >= 0) m_backendCombo->setCurrentIndex(cudaIdx);
-
-    auto* renderForm = new QFormLayout;
-    renderForm->addRow("Max iter",     m_iterSpin);
-    renderForm->addRow("Precision",    m_precCombo);
-    renderForm->addRow("Antialiasing", m_ssCombo);
-    renderForm->addRow("Backend",      m_backendCombo);
-    auto* renderBox = new QGroupBox("Rendering");
+    auto *renderForm = new QFormLayout;
+    renderForm->addRow(QStringLiteral("Max iter"), m_iterSpin);
+    renderForm->addRow(QStringLiteral("Precision"), m_precisionCombo);
+    renderForm->addRow(QStringLiteral("Antialiasing"), m_aaCombo);
+    renderForm->addRow(QStringLiteral("Backend"), m_backendCombo);
+    auto *renderBox = new QGroupBox(QStringLiteral("Rendering"));
     renderBox->setLayout(renderForm);
 
-    // ---- Color group ---------------------------------------------------------
-    m_colorCombo = new QComboBox;
-    m_colorCombo->addItem("Electric");
-    m_colorCombo->addItem("Fire");
-    m_colorCombo->addItem("Ocean");
-    m_colorCombo->addItem("Twilight");
-    m_colorCombo->addItem("Neon");
-    m_colorCombo->addItem("Grayscale");
+    // color
+    m_paletteCombo = new QComboBox;
+    for (const char *name : kPaletteNames) m_paletteCombo->addItem(QString::fromUtf8(name));
 
     m_densitySlider = new QSlider(Qt::Horizontal);
-    m_densitySlider->setRange(25, 400);            // maps to 0.25 .. 4.0
+    m_densitySlider->setRange(25, 400); // 0.25 .. 4.0
     m_densitySlider->setValue(100);
-    m_densitySlider->setToolTip("Stretches / compresses the palette cycle");
+    m_densitySlider->setToolTip(QStringLiteral("Stretches / compresses the palette cycle"));
 
     m_offsetSlider = new QSlider(Qt::Horizontal);
-    m_offsetSlider->setRange(0, 99);               // maps to 0.00 .. 0.99
-    m_offsetSlider->setValue(0);
-    m_offsetSlider->setToolTip("Rotates the palette");
+    m_offsetSlider->setRange(0, 99); // 0.00 .. 0.99
+    m_offsetSlider->setToolTip(QStringLiteral("Rotates the palette"));
 
-    auto* colorForm = new QFormLayout;
-    colorForm->addRow("Palette", m_colorCombo);
-    colorForm->addRow("Density", m_densitySlider);
-    colorForm->addRow("Offset",  m_offsetSlider);
-    auto* colorBox = new QGroupBox("Color");
+    auto *colorForm = new QFormLayout;
+    colorForm->addRow(QStringLiteral("Palette"), m_paletteCombo);
+    colorForm->addRow(QStringLiteral("Density"), m_densitySlider);
+    colorForm->addRow(QStringLiteral("Offset"), m_offsetSlider);
+    auto *colorBox = new QGroupBox(QStringLiteral("Color"));
     colorBox->setLayout(colorForm);
 
-    // ---- Buttons -------------------------------------------------------------
-    m_benchButton  = new QPushButton("Benchmark all backends");
-    m_benchButton->setToolTip("3 runs per back-end, best time reported (Ctrl+B)");
-    auto* resetButton = new QPushButton("Reset view");
-    resetButton->setToolTip("Ctrl+R");
+    // actions
+    m_benchButton = new QPushButton(QStringLiteral("Benchmark all backends"));
+    m_benchButton->setToolTip(QStringLiteral("%1 runs per back-end, best time reported (Ctrl+B)").arg(kBenchmarkRepeats));
+    auto *resetButton = new QPushButton(QStringLiteral("Reset view"));
+    resetButton->setToolTip(QStringLiteral("Ctrl+R"));
 
-    m_exportButton = new QPushButton("Export PNG\u2026");
-    m_exportButton->setToolTip("Renders at the chosen multiple of the current\n"
-                               "view size with 2\u00D72 supersampling (Ctrl+E)");
+    m_exportButton = new QPushButton(QStringLiteral("Export PNG…"));
+    m_exportButton->setToolTip(QStringLiteral("Renders at the chosen multiple of the current\n"
+                                              "view size with 2×2 supersampling (Ctrl+E)"));
     m_exportScale = new QComboBox;
-    m_exportScale->addItem("1\u00D7", 1);
-    m_exportScale->addItem("2\u00D7", 2);
-    m_exportScale->addItem("4\u00D7", 4);
+    for (int scale : {1, 2, 4}) m_exportScale->addItem(QStringLiteral("%1×").arg(scale), scale);
     m_exportScale->setCurrentIndex(1);
-    auto* exportRow = new QHBoxLayout;
+    auto *exportRow = new QHBoxLayout;
     exportRow->addWidget(m_exportButton, 1);
     exportRow->addWidget(m_exportScale);
 
-    // ---- Timing box ------------------------------------------------------------
-    m_timingLabel = new QLabel("\u2014");
+    // timing
+    m_timingLabel = new QLabel(QStringLiteral("—"));
     m_timingLabel->setWordWrap(true);
-    m_benchLabel  = new QLabel();
+    m_benchLabel = new QLabel;
     m_benchLabel->setWordWrap(true);
     m_benchLabel->setTextFormat(Qt::RichText);
+    auto *separator = new QFrame;
+    separator->setFrameShape(QFrame::HLine);
 
-    auto* statusBox    = new QGroupBox("Timing");
-    auto* statusLayout = new QVBoxLayout;
-    statusLayout->addWidget(m_timingLabel);
-    auto* line = new QFrame;
-    line->setFrameShape(QFrame::HLine);
-    statusLayout->addWidget(line);
-    statusLayout->addWidget(m_benchLabel);
-    statusBox->setLayout(statusLayout);
+    auto *timingLayout = new QVBoxLayout;
+    timingLayout->addWidget(m_timingLabel);
+    timingLayout->addWidget(separator);
+    timingLayout->addWidget(m_benchLabel);
+    auto *timingBox = new QGroupBox(QStringLiteral("Timing"));
+    timingBox->setLayout(timingLayout);
 
-    auto* hint = new QLabel("Scroll to zoom \u00B7 drag to pan\n"
-                            "Right-click: pick Julia c at cursor");
-    hint->setStyleSheet("color: #888;");
+    auto *hint = new QLabel(QStringLiteral("Scroll to zoom · drag to pan\n"
+                                           "Right-click: pick Julia c at cursor"));
+    hint->setStyleSheet(QStringLiteral("color: #888;"));
 
-    auto* panelLayout = new QVBoxLayout;
+    auto *panelLayout = new QVBoxLayout;
     panelLayout->addWidget(fractalBox);
     panelLayout->addWidget(renderBox);
     panelLayout->addWidget(colorBox);
     panelLayout->addWidget(m_benchButton);
     panelLayout->addWidget(resetButton);
     panelLayout->addLayout(exportRow);
-    panelLayout->addWidget(statusBox);
+    panelLayout->addWidget(timingBox);
     panelLayout->addStretch();
     panelLayout->addWidget(hint);
 
-    auto* panel = new QWidget;
+    auto *panel = new QWidget;
     panel->setLayout(panelLayout);
-    panel->setFixedWidth(300);
+    panel->setFixedWidth(kPanelWidth);
 
-    auto* central       = new QWidget;
-    auto* centralLayout = new QHBoxLayout(central);
-    centralLayout->setContentsMargins(0, 0, 0, 0);
-    centralLayout->addWidget(panel);
-    centralLayout->addWidget(m_canvas, 1);
-    setCentralWidget(central);
-    resize(1200, 760);
+    connect(resetButton, &QPushButton::clicked, this, [this] {
+        resetView();
+        requestRender(false);
+    });
+    new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this, resetButton, &QPushButton::click);
+    return panel;
+}
 
-    // ---- Status bar: live coordinates and zoom factor ------------------------
-    m_coordLabel = new QLabel("c = \u2014");
-    m_zoomLabel  = new QLabel("zoom 1.0\u00D7");
-    statusBar()->addWidget(m_coordLabel, 1);
-    statusBar()->addPermanentWidget(m_zoomLabel);
-
-    // ---- Worker thread --------------------------------------------------------
+void MainWindow::startWorker()
+{
     m_worker = new RenderWorker;
     m_worker->moveToThread(&m_thread);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
 
-    connect(this, &MainWindow::renderJob,    m_worker, &RenderWorker::doRender);
-    connect(this, &MainWindow::benchmarkJob, m_worker, &RenderWorker::doBenchmark);
-    connect(this, &MainWindow::exportJob,    m_worker, &RenderWorker::doExport);
+    connect(this, &MainWindow::renderJob, m_worker, &RenderWorker::render, Qt::QueuedConnection);
+    connect(this, &MainWindow::benchmarkJob, m_worker, &RenderWorker::benchmark, Qt::QueuedConnection);
+    connect(this, &MainWindow::exportJob, m_worker, &RenderWorker::exportPng, Qt::QueuedConnection);
 
-    connect(m_worker, &RenderWorker::renderDone, this, &MainWindow::onRenderDone);
-    connect(m_worker, &RenderWorker::benchLine,  this, &MainWindow::onBenchLine);
-    connect(m_worker, &RenderWorker::benchDone,  this, &MainWindow::onBenchDone);
-    connect(m_worker, &RenderWorker::exportDone, this, &MainWindow::onExportDone);
+    connect(m_worker, &RenderWorker::renderDone, this, &MainWindow::onRenderDone, Qt::QueuedConnection);
+    connect(m_worker, &RenderWorker::benchmarkLine, this, &MainWindow::onBenchmarkLine, Qt::QueuedConnection);
+    connect(m_worker, &RenderWorker::benchmarkDone, this, &MainWindow::onBenchmarkDone, Qt::QueuedConnection);
+    connect(m_worker, &RenderWorker::exportDone, this, &MainWindow::onExportDone, Qt::QueuedConnection);
 
     m_thread.start();
+}
 
-    // ---- Signals ---------------------------------------------------------------
-    connect(m_typeCombo,    &QComboBox::currentIndexChanged, this, &MainWindow::onFractalTypeChanged);
-    connect(m_powerSpin,    &QSpinBox::valueChanged,         this, &MainWindow::onControlsChanged);
-    connect(m_juliaCX,      &QDoubleSpinBox::valueChanged,   this, &MainWindow::onControlsChanged);
-    connect(m_juliaCY,      &QDoubleSpinBox::valueChanged,   this, &MainWindow::onControlsChanged);
-    connect(m_iterSpin,     &QSpinBox::valueChanged,         this, &MainWindow::onControlsChanged);
-    connect(m_precCombo,    &QComboBox::currentIndexChanged, this, &MainWindow::onControlsChanged);
-    connect(m_ssCombo,      &QComboBox::currentIndexChanged, this, &MainWindow::onControlsChanged);
-    connect(m_backendCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onControlsChanged);
-    connect(m_colorCombo,   &QComboBox::currentIndexChanged, this, &MainWindow::onControlsChanged);
-    connect(m_densitySlider,&QSlider::valueChanged,          this, &MainWindow::onControlsChanged);
-    connect(m_offsetSlider, &QSlider::valueChanged,          this, &MainWindow::onControlsChanged);
+void MainWindow::connectControls()
+{
+    connect(m_typeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onTypeChanged);
+    for (QSpinBox *spin : {m_powerSpin, m_iterSpin})
+        connect(spin, &QSpinBox::valueChanged, this, &MainWindow::onControlsChanged);
+    for (QDoubleSpinBox *spin : {m_juliaRe, m_juliaIm})
+        connect(spin, &QDoubleSpinBox::valueChanged, this, &MainWindow::onControlsChanged);
+    for (QComboBox *combo : {m_precisionCombo, m_aaCombo, m_backendCombo, m_paletteCombo})
+        connect(combo, &QComboBox::currentIndexChanged, this, &MainWindow::onControlsChanged);
+    for (QSlider *slider : {m_densitySlider, m_offsetSlider})
+        connect(slider, &QSlider::valueChanged, this, &MainWindow::onControlsChanged);
 
-    connect(m_benchButton,  &QPushButton::clicked,           this, &MainWindow::onBenchmark);
-    connect(resetButton,    &QPushButton::clicked,           this, &MainWindow::onResetView);
-    connect(m_exportButton, &QPushButton::clicked,           this, &MainWindow::onExport);
+    connect(m_benchButton, &QPushButton::clicked, this, &MainWindow::onBenchmark);
+    connect(m_exportButton, &QPushButton::clicked, this, &MainWindow::onExport);
+    new QShortcut(QKeySequence(QStringLiteral("Ctrl+B")), this, this, &MainWindow::onBenchmark);
+    new QShortcut(QKeySequence(QStringLiteral("Ctrl+E")), this, this, &MainWindow::onExport);
 
-    connect(m_canvas, &FractalWidget::zoomRequested,   this, &MainWindow::onZoom);
-    connect(m_canvas, &FractalWidget::panRequested,    this, &MainWindow::onPan);
-    connect(m_canvas, &FractalWidget::canvasResized,   this, &MainWindow::onCanvasResized);
-    connect(m_canvas, &FractalWidget::hovered,         this, &MainWindow::onHovered);
+    connect(m_canvas, &FractalWidget::zoomRequested, this, &MainWindow::onZoom);
+    connect(m_canvas, &FractalWidget::panRequested, this, &MainWindow::onPan);
+    connect(m_canvas, &FractalWidget::canvasResized, this, &MainWindow::onCanvasResized);
+    connect(m_canvas, &FractalWidget::hovered, this, &MainWindow::onHovered);
     connect(m_canvas, &FractalWidget::juliaSeedPicked, this, &MainWindow::onJuliaSeedPicked);
-
-    new QShortcut(QKeySequence("Ctrl+B"), this, this, &MainWindow::onBenchmark);
-    new QShortcut(QKeySequence("Ctrl+R"), this, this, &MainWindow::onResetView);
-    new QShortcut(QKeySequence("Ctrl+E"), this, this, &MainWindow::onExport);
-
-    m_suppress = false;
-    // The first canvasResized (on show) triggers the initial render.
 }
 
-MainWindow::~MainWindow() {
-    m_thread.quit();
-    m_thread.wait();
-}
+// ---- view ---------------------------------------------------------------------
 
-Backend MainWindow::currentBackend() const {
+Backend MainWindow::currentBackend() const
+{
     return static_cast<Backend>(m_backendCombo->currentData().toInt());
 }
 
-void MainWindow::pullParamsFromControls() {
-    m_params.type         = (FractalType)m_typeCombo->currentData().toInt();
-    m_params.power        = m_powerSpin->value();
-    m_params.juliaCX      = m_juliaCX->value();
-    m_params.juliaCY      = m_juliaCY->value();
-    m_params.maxIter      = m_iterSpin->value();
-    m_params.doublePrecision = (m_precCombo->currentIndex() == 1);
-    m_params.supersample  = (m_ssCombo->currentIndex() == 1) ? 2 : 1;
-    m_params.colorScheme  = m_colorCombo->currentIndex();
-    m_params.colorDensity = m_densitySlider->value() / 100.0f;
-    m_params.colorOffset  = m_offsetSlider->value()  / 100.0f;
+QPointF MainWindow::toComplex(QPointF devicePos) const
+{
+    const double scale = m_params.spanX / m_params.width;
+    return {m_params.centerX + (devicePos.x() - m_params.width * 0.5) * scale,
+            m_params.centerY + (devicePos.y() - m_params.height * 0.5) * scale};
 }
 
-// ---- Latest-wins job coalescing --------------------------------------------
-//
-// At most one job is ever in flight on the worker; while it runs, the newest
-// request simply overwrites the previous pending one. After a preview frame
-// lands and nothing newer is queued, a full-quality frame is scheduled
-// automatically, so interaction stays fluid and always settles sharp.
-
-void MainWindow::dispatch(const FractalParams& p, Backend b, bool preview) {
-    m_busy = true;
-    emit renderJob(p, b, preview);
+void MainWindow::readControls()
+{
+    m_params.type = static_cast<FractalType>(m_typeCombo->currentData().toInt());
+    m_params.power = m_powerSpin->value();
+    m_params.juliaCX = m_juliaRe->value();
+    m_params.juliaCY = m_juliaIm->value();
+    m_params.maxIter = m_iterSpin->value();
+    m_params.doublePrecision = m_precisionCombo->currentIndex() == 1;
+    m_params.supersample = m_aaCombo->currentIndex() == 1 ? 2 : 1;
+    m_params.palette = m_paletteCombo->currentIndex();
+    m_params.colorDensity = static_cast<float>(m_densitySlider->value()) / 100.0f;
+    m_params.colorOffset = static_cast<float>(m_offsetSlider->value()) / 100.0f;
 }
 
-void MainWindow::scheduleRender(bool preview) {
-    if (m_suppress) return;
-    if (m_params.width <= 0 || m_params.height <= 0) return;
-
-    FractalParams p = m_params;
-    if (preview) {
-        // Quick half-resolution frame; the widget stretches it meanwhile.
-        p.width       = std::max(1, p.width  / 2);
-        p.height      = std::max(1, p.height / 2);
-        p.supersample = 1;
-    }
-
-    if (m_busy) {
-        m_pendingParams  = p;
-        m_pendingBackend = currentBackend();
-        m_pendingPreview = preview;
-        m_pendingValid   = true;
-    } else {
-        dispatch(p, currentBackend(), preview);
-    }
-}
-
-void MainWindow::onRenderDone(RenderResult r, bool preview) {
-    m_busy = false;
-    if (r.ok) {
-        m_canvas->setImage(r.image);
-        if (!preview)
-            m_timingLabel->setText(QString("%1\n%2 ms")
-                                       .arg(r.backendName)
-                                       .arg(QString::number(r.milliseconds, 'f', 2)));
-    }
-
-    if (m_pendingValid) {
-        m_pendingValid = false;
-        dispatch(m_pendingParams, m_pendingBackend, m_pendingPreview);
-    } else if (preview) {
-        scheduleRender(false);   // settle to a sharp full-resolution frame
-    }
-}
-
-// ---- Slots -------------------------------------------------------------------
-
-void MainWindow::onControlsChanged() {
-    if (m_suppress) return;
-    pullParamsFromControls();
-    scheduleRender(false);
-}
-
-void MainWindow::resetViewForType() {
+void MainWindow::resetView()
+{
     switch (m_params.type) {
     case FractalType::Julia:
-        m_params.centerX = 0.0;  m_params.centerY = 0.0;  m_params.spanX = 3.0; break;
-    case FractalType::BurningShip:
-        // Default view framing the whole ship, antennas up.
-        m_params.centerX = -0.4; m_params.centerY = -0.4; m_params.spanX = 3.5; break;
+        m_params.centerX = 0.0;
+        m_params.centerY = 0.0;
+        break;
+    case FractalType::BurningShip: // frames the whole ship, antennas up
+        m_params.centerX = -0.4;
+        m_params.centerY = -0.4;
+        break;
     default:
-        m_params.centerX = -0.5; m_params.centerY = 0.0;  m_params.spanX = 3.5; break;
+        m_params.centerX = -0.5;
+        m_params.centerY = 0.0;
+        break;
     }
-    m_zoomLabel->setText("zoom 1.0\u00D7");
+    m_params.spanX = defaultSpan(m_params.type);
+    updateZoomLabel();
 }
 
-void MainWindow::onFractalTypeChanged() {
-    if (m_suppress) return;
-    pullParamsFromControls();
-
-    bool julia = (m_params.type == FractalType::Julia);
-    m_juliaCX->setEnabled(julia);
-    m_juliaCY->setEnabled(julia);
-    m_powerSpin->setEnabled(m_params.type == FractalType::Multibrot);
-
-    resetViewForType();
-    scheduleRender(false);
+void MainWindow::updateZoomLabel()
+{
+    const double zoom = defaultSpan(m_params.type) / m_params.spanX;
+    m_zoomLabel->setText(QStringLiteral("zoom %1×").arg(zoom < 1000.0 ? QString::number(zoom, 'f', 1) : QString::number(zoom, 'g', 3)));
 }
 
-void MainWindow::onResetView() {
-    resetViewForType();
-    scheduleRender(false);
+// ---- jobs -----------------------------------------------------------------------
+//
+// At most one job runs on the worker. While one runs, the newest render
+// request replaces the previous pending one, and the running render is told
+// to give up (latest-wins). A benchmark or export asked for meanwhile runs
+// once the worker is free. After a preview lands with nothing newer queued,
+// the full-quality frame follows automatically.
+
+void MainWindow::requestRender(bool preview)
+{
+    if (m_params.width <= 0 || m_params.height <= 0) return;
+
+    PendingRender r{m_params, currentBackend(), preview, ++m_jobCounter};
+    if (r.backend == Backend::Cuda) r.preview = false; // a full GPU frame is quick enough
+    if (r.preview) {
+        // Quick half-resolution frame; the canvas stretches it meanwhile.
+        r.params.width = std::max(1, r.params.width / 2);
+        r.params.height = std::max(1, r.params.height / 2);
+        r.params.supersample = 1;
+    }
+    m_viewSharp = false;
+    m_worker->supersede(r.job);
+    if (m_activity == Activity::Idle)
+        dispatch(r);
+    else
+        m_pending = r;
 }
 
-void MainWindow::onZoom(QPointF pos, double factor) {
-    double scale = m_params.spanX / m_params.width;
-    // Complex coordinate currently under the cursor.
-    double cx = m_params.centerX + (pos.x() - m_params.width  * 0.5) * scale;
-    double cy = m_params.centerY + (pos.y() - m_params.height * 0.5) * scale;
-
-    m_params.spanX *= factor;
-    double ns = m_params.spanX / m_params.width;
-
-    // Keep that same complex point under the cursor after the zoom.
-    m_params.centerX = cx - (pos.x() - m_params.width  * 0.5) * ns;
-    m_params.centerY = cy - (pos.y() - m_params.height * 0.5) * ns;
-
-    m_zoomLabel->setText(QString("zoom %1\u00D7")
-                             .arg(QString::number(3.5 / m_params.spanX, 'g', 3)));
-    scheduleRender(true);
+void MainWindow::dispatch(const PendingRender &r)
+{
+    setActivity(Activity::Render);
+    emit renderJob(r.params, r.backend, r.preview, r.job);
 }
 
-void MainWindow::onPan(QPoint delta) {
-    double scale = m_params.spanX / m_params.width;
-    m_params.centerX -= delta.x() * scale;
-    m_params.centerY -= delta.y() * scale;
-    scheduleRender(true);
-}
-
-void MainWindow::onCanvasResized(QSize s) {
-    m_params.width  = s.width();
-    m_params.height = s.height();
-    scheduleRender(true);
-}
-
-QPointF MainWindow::widgetToComplex(QPointF pos) const {
-    double scale = m_params.spanX / m_params.width;
-    return { m_params.centerX + (pos.x() - m_params.width  * 0.5) * scale,
-             m_params.centerY + (pos.y() - m_params.height * 0.5) * scale };
-}
-
-void MainWindow::onHovered(QPointF pos) {
-    QPointF c = widgetToComplex(pos);
-    m_coordLabel->setText(QString("c = %1 %2 %3i \u00B7 span %4")
-                              .arg(QString::number(c.x(), 'f', 10))
-                              .arg(c.y() < 0 ? "\u2212" : "+")
-                              .arg(QString::number(std::abs(c.y()), 'f', 10))
-                              .arg(QString::number(m_params.spanX, 'g', 3)));
-}
-
-void MainWindow::onJuliaSeedPicked(QPointF pos) {
-    QPointF c = widgetToComplex(pos);
-
-    m_suppress = true;
-    m_juliaCX->setValue(std::clamp(c.x(), -2.0, 2.0));
-    m_juliaCY->setValue(std::clamp(c.y(), -2.0, 2.0));
-    int juliaIdx = m_typeCombo->findData((int)FractalType::Julia);
-    m_typeCombo->setCurrentIndex(juliaIdx);
-    m_suppress = false;
-
-    onFractalTypeChanged();   // enables the spins, resets the view, renders
-}
-
-// ---- Benchmark ---------------------------------------------------------------
-
-void MainWindow::setUiBusy(bool busy) {
-    m_benchButton->setEnabled(!busy);
-    m_exportButton->setEnabled(!busy);
-}
-
-void MainWindow::onBenchmark() {
-    if (m_busy) return;                 // a render is in flight; click again
-    pullParamsFromControls();
-
+void MainWindow::startBenchmark()
+{
     m_benchLines.clear();
-    m_benchLines << QString("<b>Benchmark</b> (%1\u00D7%2, %3 iter, %4%5)")
-                        .arg(m_params.width).arg(m_params.height)
+    m_benchLines << QStringLiteral("<b>Benchmark</b> (%1×%2, %3 iter, %4%5)")
+                        .arg(m_params.width)
+                        .arg(m_params.height)
                         .arg(m_params.maxIter)
-                        .arg(m_params.doublePrecision ? "double" : "float")
-                        .arg(m_params.supersample > 1 ? ", 2\u00D72 AA" : "");
-    m_benchLabel->setText(m_benchLines.join("<br/>") + "<br/><i>running\u2026</i>");
-
-    setUiBusy(true);
-    m_busy = true;
-    emit benchmarkJob(m_params, 3);
+                        .arg(m_params.doublePrecision ? QStringLiteral("double") : QStringLiteral("float"))
+                        .arg(m_params.supersample > 1 ? QStringLiteral(", 2×2 AA") : QString());
+    onBenchmarkLine(QString());
+    setActivity(Activity::Benchmark);
+    emit benchmarkJob(m_params, kBenchmarkRepeats);
 }
 
-void MainWindow::onBenchLine(QString line) {
-    m_benchLines << line;
-    m_benchLabel->setText(m_benchLines.join("<br/>") + "<br/><i>running\u2026</i>");
-}
-
-void MainWindow::onBenchDone(RenderResult last) {
-    m_benchLabel->setText(m_benchLines.join("<br/>"));
-    if (last.ok)
-        m_canvas->setImage(last.image);   // leave the last (GPU) image on screen
-    setUiBusy(false);
-    m_busy = false;
-    if (m_pendingValid) {
-        m_pendingValid = false;
-        dispatch(m_pendingParams, m_pendingBackend, m_pendingPreview);
-    }
-}
-
-// ---- PNG export ----------------------------------------------------------------
-
-void MainWindow::onExport() {
-    if (m_busy) return;
-    pullParamsFromControls();
-
-    QString suggested = QString("fractal_%1.png")
-        .arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss"));
-    QString path = QFileDialog::getSaveFileName(this, "Export PNG", suggested,
-                                                "PNG images (*.png)");
-    if (path.isEmpty()) return;
-
-    int scale = m_exportScale->currentData().toInt();
-    FractalParams p = m_params;
-    p.width      *= scale;
-    p.height     *= scale;
-    p.supersample = 2;                    // exports always get antialiasing
-
-    statusBar()->showMessage(QString("Exporting %1\u00D7%2\u2026")
-                                 .arg(p.width).arg(p.height));
-    setUiBusy(true);
-    m_busy = true;
+void MainWindow::startExport(const FractalParams &p, const QString &path)
+{
+    statusBar()->showMessage(QStringLiteral("Exporting %1×%2…").arg(p.width).arg(p.height));
+    setActivity(Activity::Export);
     emit exportJob(p, currentBackend(), path);
 }
 
-void MainWindow::onExportDone(bool ok, QString path, double ms) {
-    statusBar()->showMessage(ok ? QString("Saved %1 (%2 ms)")
-                                      .arg(path)
-                                      .arg(QString::number(ms, 'f', 0))
-                                : QString("Export failed: %1").arg(path),
-                             6000);
-    setUiBusy(false);
-    m_busy = false;
-    if (m_pendingValid) {
-        m_pendingValid = false;
-        dispatch(m_pendingParams, m_pendingBackend, m_pendingPreview);
+void MainWindow::setActivity(Activity a)
+{
+    m_activity = a;
+    const bool free = a == Activity::Idle || a == Activity::Render;
+    m_benchButton->setEnabled(free);
+    m_exportButton->setEnabled(free);
+}
+
+void MainWindow::onIdle()
+{
+    setActivity(Activity::Idle);
+    if (m_pending) {
+        const PendingRender r = *m_pending;
+        m_pending.reset();
+        dispatch(r);
+    } else if (m_deferred) {
+        const auto action = std::exchange(m_deferred, nullptr);
+        action();
+    } else if (!m_viewSharp) {
+        requestRender(false); // settle to a sharp full-resolution frame
     }
 }
+
+// ---- slots ----------------------------------------------------------------------
+
+void MainWindow::onControlsChanged()
+{
+    readControls();
+    requestRender(false);
+}
+
+void MainWindow::onTypeChanged()
+{
+    readControls();
+    m_juliaRe->setEnabled(m_params.type == FractalType::Julia);
+    m_juliaIm->setEnabled(m_params.type == FractalType::Julia);
+    m_powerSpin->setEnabled(m_params.type == FractalType::Multibrot);
+    resetView();
+    requestRender(false);
+}
+
+void MainWindow::onBenchmark()
+{
+    if (m_activity == Activity::Benchmark || m_activity == Activity::Export) return;
+    readControls();
+    if (m_activity == Activity::Idle)
+        startBenchmark();
+    else
+        m_deferred = [this] { startBenchmark(); };
+}
+
+void MainWindow::onExport()
+{
+    if (m_activity == Activity::Benchmark || m_activity == Activity::Export) return;
+    readControls();
+
+    const QString suggested = QStringLiteral("fractal_%1.png").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss")));
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Export PNG"), suggested, QStringLiteral("PNG images (*.png)"));
+    if (path.isEmpty()) return;
+
+    const int scale = m_exportScale->currentData().toInt();
+    FractalParams p = m_params;
+    p.width *= scale;
+    p.height *= scale;
+    p.supersample = 2; // exports always get antialiasing
+
+    if (m_activity == Activity::Idle)
+        startExport(p, path);
+    else
+        m_deferred = [this, p, path] { startExport(p, path); };
+}
+
+void MainWindow::onZoom(QPointF pos, double factor)
+{
+    // Keep the complex point under the cursor fixed while the span changes.
+    const QPointF anchor = toComplex(pos);
+    m_params.spanX *= factor;
+    const double scale = m_params.spanX / m_params.width;
+    m_params.centerX = anchor.x() - (pos.x() - m_params.width * 0.5) * scale;
+    m_params.centerY = anchor.y() - (pos.y() - m_params.height * 0.5) * scale;
+    updateZoomLabel();
+    requestRender(true);
+}
+
+void MainWindow::onPan(QPointF delta)
+{
+    const double scale = m_params.spanX / m_params.width;
+    m_params.centerX -= delta.x() * scale;
+    m_params.centerY -= delta.y() * scale;
+    requestRender(true);
+}
+
+void MainWindow::onCanvasResized(QSize size)
+{
+    m_params.width = size.width();
+    m_params.height = size.height();
+    m_worker->setDevicePixelRatio(m_canvas->devicePixelRatio());
+    requestRender(true);
+}
+
+void MainWindow::onHovered(QPointF pos)
+{
+    const QPointF c = toComplex(pos);
+    m_coordLabel->setText(QStringLiteral("c = %1 %2 %3i · span %4")
+                              .arg(c.x(), 0, 'f', 10)
+                              .arg(c.y() < 0 ? QStringLiteral("−") : QStringLiteral("+"))
+                              .arg(std::abs(c.y()), 0, 'f', 10)
+                              .arg(m_params.spanX, 0, 'g', 3));
+}
+
+void MainWindow::onJuliaSeedPicked(QPointF pos)
+{
+    if (m_params.type == FractalType::Julia) return; // the seed comes from another set
+    const QPointF c = toComplex(pos);
+    {
+        const QSignalBlocker b1(m_juliaRe), b2(m_juliaIm), b3(m_typeCombo);
+        m_juliaRe->setValue(std::clamp(c.x(), -2.0, 2.0));
+        m_juliaIm->setValue(std::clamp(c.y(), -2.0, 2.0));
+        m_typeCombo->setCurrentIndex(m_typeCombo->findData(static_cast<int>(FractalType::Julia)));
+    }
+    onTypeChanged(); // enables the spins, resets the view, renders
+}
+
+void MainWindow::onRenderDone(const RenderResult &r, bool preview, std::uint64_t job)
+{
+    // Show the frame only if nothing newer is waiting: a stale frame would
+    // flash the old view before the pending render replaces it.
+    const bool current = job == m_jobCounter;
+    if (r.ok && current) {
+        m_canvas->setImage(r.image);
+        if (!preview) {
+            m_viewSharp = true;
+            m_timingLabel->setText(QStringLiteral("%1\n%2 ms").arg(r.backendName, ms(r.milliseconds)));
+        }
+    } else if (!r.ok && !r.cancelled) {
+        m_timingLabel->setText(QStringLiteral("%1\nfailed: %2").arg(r.backendName, r.error));
+        m_viewSharp = true; // nothing to settle to
+    }
+    onIdle();
+}
+
+void MainWindow::onBenchmarkLine(const QString &line)
+{
+    if (!line.isEmpty()) m_benchLines << line;
+    m_benchLabel->setText(m_benchLines.join(QStringLiteral("<br/>")) + QStringLiteral("<br/><i>running…</i>"));
+}
+
+void MainWindow::onBenchmarkDone(const RenderResult &last)
+{
+    m_benchLabel->setText(m_benchLines.join(QStringLiteral("<br/>")));
+    if (last.ok && !m_pending) {
+        m_canvas->setImage(last.image); // leave the last (fastest back-end's) frame on screen
+        m_viewSharp = true;
+    }
+    onIdle();
+}
+
+void MainWindow::onExportDone(bool ok, const QString &path, double milliseconds)
+{
+    statusBar()->showMessage(ok ? QStringLiteral("Saved %1 (%2 ms)").arg(path, ms(milliseconds, 0))
+                                : QStringLiteral("Export failed: %1").arg(path),
+                             kStatusMessageMs);
+    onIdle();
+}
+
+} // namespace fr
